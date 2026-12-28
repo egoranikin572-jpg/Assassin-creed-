@@ -1,0 +1,26 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: barichello/godot-ci:4.3
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir -p ~/.local/share/godot/export_templates ~/.config/godot build src
+          cp -r /root/.local/share/godot/export_templates/4.3.stable ~/.local/share/godot/export_templates/
+          cp /root/.config/godot/editor_settings-4*.tres ~/.config/godot/
+          unzip -q '*.zip' -d src
+          cd "$(dirname "$(find src -name project.godot | head -1)")"
+
+          if ! grep -q '^run/main_scene=' project.godot; then
+            S=$(find . -iname main.tscn | head -1)
+            [ -n "$S" ] || S=$(find . -name '*.tscn' -not -path './addons/*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)
+            [ -n "$S" ] || { echo "В архиве нет ни одной сцены .tscn"; exit 1; }
+            echo "Главная сцена: $S"
+            grep -q '^\[application\]' project.godot || printf '\n[application]\n' >> project.godot
+            sed -i "/^\[application\]/a run/main_scene=\"res://${S#./}\"" project.godot
+          fi
+
+          sed -i '/import_etc2_astc/d' project.godot
+          grep -q '^\[rendering\]' project.godot || printf '\n
