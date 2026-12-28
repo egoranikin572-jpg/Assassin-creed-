@@ -1,0 +1,175 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack
+        id: d
+        run: |
+          mkdir -p src build
+          if ls *.zip >/dev/null 2>&1; then unzip -o -q '*.zip' -d src; fi
+          for i in 1 2 3; do
+            find src -name '*.zip' -exec sh -c 'unzip -o -q "$1" -d "${1%.zip}_unz" && rm "$1"' _ {} \;
+          done
+          echo "Файлы в архиве:"
+          find src -type f | head -60
+
+          G=$(find src -name project.godot -not -path '*/__MACOSX/*' | head -1)
+          H=$(find src -iname index.html -not -path '*/__MACOSX/*' | head -1)
+          [ -n "$H" ] || H=$(find src -iname '*.html' -not -path '*/__MACOSX/*' | head -1)
+          if [ -n "$G" ]; then
+            echo "type=godot" >> "$GITHUB_OUTPUT"
+            echo "dir=$(dirname "$G")" >> "$GITHUB_OUTPUT"
+          elif [ -n "$H" ]; then
+            echo "type=html" >> "$GITHUB_OUTPUT"
+            echo "file=$H" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::В архиве нет ни project.godot, ни .html"
+            exit 1
+          fi
+
+      - name: Godot APK
+        if: steps.d.outputs.type == 'godot'
+        env:
+          DIR: ${{ steps.d.outputs.dir }}
+        run: |
+          cat > godot.sh <<'EOF'
+          set -e
+          cd "/w/$DIR"
+          if ! grep -q '^run/main_scene=' project.godot; then
+            S=$(find . -iname main.tscn | head -1)
+            [ -n "$S" ] || S=$(find . -name '*.tscn' -not -path './addons/*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)
+            [ -n "$S" ] || { echo "В проекте нет сцен .tscn"; exit 1; }
+            grep -q '^\[application\]' project.godot || printf '\n[application]\n' >> project.godot
+            sed -i "/^\[application\]/a run/main_scene=\"res://${S#./}\"" project.godot
+          fi
+          sed -i '/import_etc2_astc/d' project.godot
+          grep -q '^\[rendering\]' project.godot || printf '\n[rendering]\n' >> project.godot
+          sed -i '/^\[rendering\]/a textures/vram_compression/import_etc2_astc=true' project.godot
+          if ! grep -qs 'name="Android"' export_presets.cfg; then
+            printf '%s\n' '[preset.0]' 'name="Android"' 'platform="Android"' 'runnable=true' 'export_filter="all_resources"' 'include_filter=""' 'exclude_filter=""' 'export_path=""' '[preset.0.options]' 'package/unique_name="com.example.game"' 'architectures/arm64-v8a=true' > export_presets.cfg
+          fi
+          godot --headless --import
+          godot --headless --export-debug "Android" /w/build/game.apk
+          EOF
+          docker run --rm -e DIR -v "$PWD:/w" barichello/godot-ci:4.3 bash /w/godot.sh
+
+      - uses: actions/setup-java@v4
+        if: steps.d.outputs.type == 'html'
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.d.outputs.type == 'html'
+        with:
+          gradle-version: '8.7'
+
+      - name: HTML APK
+        if: steps.d.outputs.type == 'html'
+        env:
+          FILE: ${{ steps.d.outputs.file }}
+        run: |
+          M=app/app/src/main
+          mkdir -p $M/java/com/example/game $M/assets
+          cp -r "$(dirname "$FILE")"/. $M/assets/
+          [ "$(basename "$FILE")" = index.html ] || cp "$FILE" $M/assets/index.html
+
+          cat > app/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.example.game'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.game'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > $M/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Game" android:hardwareAccelerated="true">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:screenOrientation="sensorLandscape"
+                  android:configChanges="orientation|screenSize|keyboardHidden"
+                  android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > $M/java/com/example/game/MainActivity.java <<'EOF'
+          package com.example.game;
+
+          import android.app.Activity;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.*;
+          import java.io.*;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  WebView web = new WebView(this);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          Uri u = r.getUrl();
+                          if (!"app.local".equals(u.getHost())) return null;
+                          String p = u.getPath().substring(1);
+                          try {
+                              return new WebResourceResponse(mime(p), "utf-8", getAssets().open(p));
+                          } catch (IOException e) {
+                              return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", null,
+                                      new ByteArrayInputStream(new byte[0]));
+                          }
+                      }
+                  });
+                  setContentView(web);
+                  web.loadUrl("https://app.local/index.html");
+              }
+
+              static String mime(String p) {
+                  p = p.toLowerCase();
+                  if (p.endsWith(".html")) return "text/html";
+                  if (p.endsWith(".js") || p.endsWith(".mjs")) return "text/javascript";
+                  if (p.endsWith(".css")) return "text/css";
+                  if (p.endsWith(".json")) return "application/json";
+                  if (p.endsWith(".wasm")) return "application/wasm";
+                  if (p.endsWith(".png")) return "image/png";
+                  if (p.endsWith(".jpg") || p.endsWith(".jpeg")) return "image/jpeg";
+                  if (p.endsWith(".svg")) return "image/svg+xml";
+                  if (p.endsWith(".mp3")) return "audio/mpeg";
+                  if (p.endsWith(".ogg")) return "audio/ogg";
+                  return "application/octet-stream";
+              }
+          }
+          EOF
+          cd app
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../build/game.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: build/game.apk
